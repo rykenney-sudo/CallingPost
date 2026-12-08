@@ -3,6 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<!-- stop phones (iOS Safari especially) from turning the sample numbers, dates and addresses into tap-to-call / tap-to-open links -->
+<meta name="format-detection" content="telephone=no, date=no, address=no, email=no">
 <title>CallingPost Dashboard</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -595,6 +597,8 @@
 <script>(function(){function m(){document.documentElement.classList.toggle('moderator',/[?#&]moderator\b/i.test(location.search+location.hash));}m();addEventListener('hashchange',m);})();</script>
 <style>
   html:not(.moderator) .flow-reset,html:not(.moderator) #tweaks{display:none !important;}
+  /* belt and braces: if a phone still auto-links a number, make that link inert and unstyled */
+  a[href^="tel:"],a[href^="sms:"],a[x-apple-data-detectors]{color:inherit !important;text-decoration:none !important;font:inherit !important;pointer-events:none !important;}
   /* testers: every side-menu item except the flow under test is switched off */
   html:not(.moderator) .sidebar .nav li:not(.divider):not(#side-newcomm){opacity:.38;pointer-events:none;cursor:default;}
 </style>
@@ -3517,7 +3521,7 @@
   //  Needs a secure page (https or localhost) and microphone permission. If either is missing,
   //  the flow falls back to the silent sample recording so the prototype can still be clicked through.
   (function(){
-    var stream=null, rec=null, chunks=[], keep=false, starting=false, pendingDur=0;
+    var stream=null, rec=null, starting=false, attempt=0;
     var audio=new Audio(), url=null, total=0;
 
     // ---- talk to text: the browser's speech recognition listens alongside the recorder ----
@@ -3574,7 +3578,12 @@
     playBtn.addEventListener('click',function(){
       if(window.cpTts&&window.cpTts.active()){ window.cpTts.toggle(); return; }
       if(!url){ say(''); alertNoAudio(); return; }
-      if(audio.paused) audio.play().catch(function(){}); else audio.pause();
+      if(audio.paused) audio.play().catch(function(err){
+        // say so if the phone refuses to play a recording, instead of a Play button that does nothing
+        if(err&&err.name==='AbortError') return;
+        var t=$('toast'); $('toast-msg').textContent='This recording couldn\u2019t be played'+(err&&err.name?' ('+err.name+')':'')+'. Please record it again.';
+        t.style.display='flex'; setTimeout(function(){ t.style.display='none'; },4000);
+      }); else audio.pause();
     });
     function alertNoAudio(){
       var t=$('toast'); $('toast-msg').textContent='This is a sample recording, so there is no audio to play.';
@@ -3592,6 +3601,12 @@
       var f=$('wav-file').files[0]; if(f) setSource(URL.createObjectURL(f),0);
     });
 
+    // Phones can't share the microphone between the recorder and speech recognition (the recogniser takes it over
+    // and the recording comes back silent or fails), so live talk-to-text only runs on computers.
+    var MOBILE=/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)||(navigator.maxTouchPoints>1&&/Macintosh/.test(navigator.userAgent));
+    function srKill(){ srWanted=false; if(sr){ try{ sr.onend=null; sr.abort(); }catch(e){} sr=null; } }
+    function toast(msg){ var t=$('toast'); $('toast-msg').textContent=msg; t.style.display='flex'; setTimeout(function(){ t.style.display='none'; },4000); }
+
     window.cpRec={
       idle:function(){ say(''); },
       clear:function(){ setSource(null); },
@@ -3600,35 +3615,77 @@
         var ok=navigator.mediaDevices&&navigator.mediaDevices.getUserMedia&&window.MediaRecorder;
         if(!ok){ say('This browser or page can\u2019t use the microphone, so this is a silent sample recording.'); go(); return; }
         starting=true; say('Allow microphone access to start recording\u2026');
-        navigator.mediaDevices.getUserMedia({audio:true}).then(function(s){
-          starting=false;
-          if($('mic-modal').style.display==='none'){ s.getTracks().forEach(function(t){ t.stop(); }); return; }
-          stream=s; chunks=[]; keep=false;
-          rec=new MediaRecorder(s);
-          rec.ondataavailable=function(e){ if(e.data&&e.data.size) chunks.push(e.data); };
-          rec.onstop=function(){
-            var type=this.mimeType||'audio/webm'; release();
-            if(keep&&chunks.length) setSource(URL.createObjectURL(new Blob(chunks,{type:type})),pendingDur);
-            chunks=[]; keep=false;
-          };
-          rec.start(); say('Recording\u2026'); go();
-          heardFinal=''; heardInterim=''; kept=false; srWanted=true; srStart();
-        }).catch(function(){
-          starting=false;
-          say('Couldn\u2019t reach your microphone, so this is a silent sample recording.'); go();
-        });
+        try{ audio.pause(); }catch(e){}       // playback and capture should not fight over the phone's audio
+        srKill();                             // nor should a recogniser left over from the last take
+        var mine=++attempt, tries=0;
+        function open(){ return $('mic-modal').style.display!=='none'; }
+        function sample(msg){               // carry on with a silent sample so the flow is never a dead end
+          if(mine!==attempt) return; attempt++; clearTimeout(timer); starting=false;
+          if(!open()) return;
+          say(msg+', so this is a silent sample recording.'); go();
+        }
+        // if the browser never answers, don't leave the Start button dead
+        var timer=setTimeout(function(){ sample('The microphone didn\u2019t respond'); },20000);
+        function ask(){
+          tries++;
+          navigator.mediaDevices.getUserMedia({audio:true}).then(function(s){
+            var track=s.getAudioTracks()[0];
+            function drop(){ s.getTracks().forEach(function(t){ t.stop(); }); }
+            if(mine!==attempt||!open()){ drop(); if(mine===attempt){ attempt++; clearTimeout(timer); starting=false; } return; }
+            // a phone can hand back a microphone that is already dead when the last take has only just let go of it
+            if(!track||track.readyState!=='live'){ drop(); if(tries<3) setTimeout(ask,500); else sample('The microphone wasn\u2019t ready'); return; }
+            // everything for this take lives in this closure, so one take can never touch another's audio or microphone
+            var parts=[], r;
+            try{ r=new MediaRecorder(s); r.start(); }
+            catch(err){ drop(); if(tries<3) setTimeout(ask,500); else sample('This browser couldn\u2019t start recording'+(err&&err.name?' ('+err.name+')':'')); return; }
+            attempt++; clearTimeout(timer); starting=false;
+            r.cpKeep=false; r.cpDur=0;
+            r.ondataavailable=function(e){ if(e.data&&e.data.size) parts.push(e.data); };
+            r.onstop=function(){
+              drop();                                   // let go of the microphone only once the audio is in
+              if(stream===s) stream=null;
+              if(!r.cpKeep) return;
+              if(parts.length) setSource(URL.createObjectURL(new Blob(parts,{type:r.mimeType||parts[0].type||'audio/webm'})),r.cpDur);
+              else { setSource(null); toast('That recording didn\u2019t capture any sound. Please record it again.'); }
+            };
+            r.onerror=function(){ if(rec===r) say('Recording was interrupted. Tap Stop, then record again.'); };
+            track.onended=function(){ if(rec===r) say('The microphone was interrupted. Tap Stop, then record again.'); };
+            track.onmute=function(){ if(rec===r) say('The microphone is muted or in use by something else\u2026'); };
+            track.onunmute=function(){ if(rec===r&&r.state==='recording') say('Recording\u2026'); };
+            stream=s; rec=r;
+            say('Recording\u2026'); go();
+            heardFinal=''; heardInterim=''; kept=false;
+            if(!MOBILE){ srWanted=true; srStart(); }
+          }).catch(function(err){
+            if(mine!==attempt) return;
+            var n=err&&err.name||'';
+            // "busy" style failures clear up on their own a moment later; a refusal or a missing microphone does not
+            if(tries<3&&open()&&!/NotAllowed|NotFound|Security|PermissionDenied/.test(n)){ setTimeout(ask,500); return; }
+            sample(/NotAllowed|PermissionDenied|Security/.test(n)?'Microphone access is turned off for this page':'Couldn\u2019t reach your microphone'+(n?' ('+n+')':''));
+          });
+        }
+        ask();
       },
       pause:function(p){
         if(!rec) return;
-        try{ if(p&&rec.state==='recording'){ rec.pause(); srStop(); say('Paused'); } else if(!p&&rec.state==='paused'){ rec.resume(); srWanted=true; srStart(); say('Recording\u2026'); } }catch(e){}
+        try{
+          if(p&&rec.state==='recording'){ rec.pause(); srStop(); say('Paused'); }
+          else if(!p&&rec.state==='paused'){ rec.resume(); if(!MOBILE){ srWanted=true; srStart(); } say('Recording\u2026'); }
+        }catch(e){}
       },
       stop:function(seconds){
-        if(rec&&rec.state!=='inactive'){ keep=true; pendingDur=seconds; var r=rec; rec=null; r.stop(); srStop(); kept=true; transcript=tidy(heardFinal+' '+heardInterim); }
+        if(rec&&rec.state!=='inactive'){
+          var r=rec; rec=null; r.cpKeep=true; r.cpDur=seconds;
+          srStop(); kept=true; transcript=tidy(heardFinal+' '+heardInterim);
+          try{ r.stop(); }catch(e){ if(r.onstop) r.onstop(); }
+        }
         else { setSource(null); }   // sample recording: nothing was captured
       },
       cancel:function(){
-        if(rec&&rec.state!=='inactive'){ keep=false; var r=rec; rec=null; r.stop(); srStop(); heardFinal=''; heardInterim=''; }
-        release(); say('');
+        // discards a take in progress; a take that was just stopped releases its own microphone when its audio is saved
+        if(rec&&rec.state!=='inactive'){ var r=rec; rec=null; r.cpKeep=false; srStop(); heardFinal=''; heardInterim=''; try{ r.stop(); }catch(e){ if(r.onstop) r.onstop(); } }
+        attempt++; starting=false;
+        say('');
       }
     };
   })();
